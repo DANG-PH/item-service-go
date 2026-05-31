@@ -70,3 +70,8 @@ docker/build:
 
 docker/run:
 	docker run --env-file .env -p 8080:8080 game-service-go
+
+proto-win:
+	if not exist internal\protocol\pb mkdir internal\protocol\pb
+	protoc --proto_path=proto --go_out=internal/protocol/pb --go_opt=paths=source_relative --go-grpc_out=internal/protocol/pb --go-grpc_opt=paths=source_relative proto/item.proto
+	@echo "Generated: internal/protocol/pb/item.pb.go + item_grpc.pb.go"
