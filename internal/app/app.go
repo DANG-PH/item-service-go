@@ -3,76 +3,89 @@ package app
 import (
 	"context"
 	"fmt"
-	"net/http"
-	"os"
-	"os/signal"
-	"syscall"
-	"time"
+	"log/slog"
 
 	"github.com/DANG-PH/item-service-go/internal/config"
-	"github.com/DANG-PH/item-service-go/internal/transport/http/middleware"
+	"github.com/DANG-PH/item-service-go/internal/item"
+	itemmysql "github.com/DANG-PH/item-service-go/internal/item/mysql"
+	pb "github.com/DANG-PH/item-service-go/internal/protocol/pb"
+	grpcserver "github.com/DANG-PH/item-service-go/internal/transport/grpc"
+	httpserver "github.com/DANG-PH/item-service-go/internal/transport/http"
+
+	"gorm.io/driver/mysql"
+	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 )
 
 type App struct {
-	cfg    *config.Config
-	server *http.Server
+	cfg        *config.Config
+	log        *slog.Logger
+	db         *gorm.DB
+	grpcServer *grpcserver.Server
+	httpServer *httpserver.HealthServer
 }
 
-func New(cfg *config.Config) *App {
-	mux := http.NewServeMux()
-
-	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"status":"ok"}`))
+func New(cfg *config.Config, log *slog.Logger) (*App, error) {
+	// 1. Open DB.
+	db, err := gorm.Open(mysql.Open(cfg.DB.DSN()), &gorm.Config{
+		Logger: gormlogger.Default.LogMode(gormlogger.Warn),
 	})
-
-	mux.HandleFunc("/ready", func(w http.ResponseWriter, r *http.Request) {
-		// TODO: thêm DB ping ở đây khi có DB
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`{"status":"ready"}`))
-	})
-
-	// Chain middleware: recovery bắt panic → logger ghi log → mux xử lý
-	handler := middleware.Recovery(middleware.Logger(mux))
-
-	server := &http.Server{
-		Addr:         fmt.Sprintf(":%d", cfg.App.Port),
-		Handler:      handler,
-		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 10 * time.Second,
-		IdleTimeout:  60 * time.Second,
+	if err != nil {
+		return nil, fmt.Errorf("connect db: %w", err)
 	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		return nil, fmt.Errorf("get sql.DB: %w", err)
+	}
+	sqlDB.SetMaxOpenConns(50)
+	sqlDB.SetMaxIdleConns(10)
+	log.Info("db connected", "host", cfg.DB.Host, "name", cfg.DB.Name)
 
-	return &App{cfg: cfg, server: server}
+	// 2. Wire deps.
+	repo := itemmysql.NewRepository(db)
+	svc := item.NewService(repo)
+	handler := item.NewHandler(svc)
+
+	// 3. gRPC server.
+	gs := grpcserver.NewServer(log, cfg.GRPCPort)
+	pb.RegisterItemServiceServer(gs.GRPC(), handler)
+
+	// 4. HTTP healthcheck server.
+	hs := httpserver.NewHealthServer(log, cfg.HTTPPort)
+
+	return &App{
+		cfg:        cfg,
+		log:        log,
+		db:         db,
+		grpcServer: gs,
+		httpServer: hs,
+	}, nil
 }
 
-func (a *App) Run() error {
-	errCh := make(chan error, 1)
+// Run chạy gRPC + HTTP song song. Trả về khi 1 trong 2 lỗi hoặc ctx hủy.
+func (a *App) Run(ctx context.Context) error {
+	errCh := make(chan error, 2)
 
-	go func() {
-		fmt.Printf("server running on :%d (env: %s)\n", a.cfg.App.Port, a.cfg.App.Env)
-		if err := a.server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			errCh <- err
-		}
-	}()
+	go func() { errCh <- a.grpcServer.Run(ctx) }()
+	go func() { errCh <- a.httpServer.Run(ctx) }()
 
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-
+	// Chờ lỗi từ 1 trong 2 server, hoặc ctx cancel.
+	// Khi ctx hủy → cả 2 server sẽ tự graceful stop (vì cùng dùng ctx).
 	select {
 	case err := <-errCh:
-		return fmt.Errorf("server error: %w", err)
-	case <-quit:
-		fmt.Println("shutting down...")
+		return err
+	case <-ctx.Done():
+		// Đợi cả 2 server stop xong.
+		<-errCh
+		<-errCh
+		return nil
 	}
+}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	if err := a.server.Shutdown(ctx); err != nil {
-		return fmt.Errorf("shutdown error: %w", err)
+func (a *App) Shutdown(_ context.Context) error {
+	a.log.Info("closing db")
+	if sqlDB, err := a.db.DB(); err == nil {
+		_ = sqlDB.Close()
 	}
-
-	fmt.Println("server stopped")
 	return nil
 }
